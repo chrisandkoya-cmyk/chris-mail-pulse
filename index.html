@@ -1994,6 +1994,9 @@
       currentSlot: '05:00',
       selectedAccount: 'all',
       selectedCategory: 'all',
+      selectedTopic: 'all',
+      renderLimit: 40,
+      showAllUrgentQuick: false,
       hideDone: false,
       theme: localStorage.getItem('cmp_theme_id') || 'cyber',
       gradientSpeed: localStorage.getItem('cmp_grad_speed') || '11s',
@@ -2005,6 +2008,23 @@
       digests: JSON.parse(localStorage.getItem('cmp_digests_v4_clean') || 'null') || SAMPLE_DIGESTS,
       webhookUrl: localStorage.getItem('cmp_discord_webhook') || DEFAULT_DISCORD_HOOK
     };
+
+    /**
+     * บันทึกแคชลง localStorage อย่างปลอดภัย (เก็บเฉพาะ 120 ฉบับล่าสุดเพื่อไม่ให้เกินโควตา 5MB ของเบราว์เซอร์เมื่อดึงเมล 6,719 ฉบับ)
+     */
+    function saveDigestsCacheSafe() {
+      try {
+        const slim = {};
+        Object.keys(state.digests).forEach(function(k) {
+          const d = state.digests[k];
+          if (!d) return;
+          slim[k] = Object.assign({}, d, {
+            items: (d.items || []).slice(0, 120)
+          });
+        });
+        localStorage.setItem('cmp_digests_v4_clean', JSON.stringify(slim));
+      } catch (e) {}
+    }
 
     /**
      * เอฟเฟกต์คลื่นแสงเวลาแตะปุ่ม โดยสร้างที่ระดับ body เพื่อไม่ให้ปุ่มต้องใช้ overflow:hidden ที่บีบข้อความ
@@ -2223,6 +2243,7 @@
 
     function setCategory(cat) {
       state.selectedCategory = cat;
+      state.renderLimit = 40;
       document.getElementById('catAll').className = 'cat-btn' + (cat === 'all' ? ' active-all' : '');
       document.getElementById('catUrgent').className = 'cat-btn' + (cat === 'urgent' ? ' active-urgent' : '');
       document.getElementById('catGeneral').className = 'cat-btn' + (cat === 'general' ? ' active-general' : '');
@@ -2231,8 +2252,40 @@
       renderEmails();
     }
 
+    /**
+     * จำแนกหมวดเรื่องหลักของอีเมลแต่ละฉบับเพื่อสรุปและกรองข้อมูลจำนวนมาก (6,719 ฉบับ) ให้อ่านง่ายในคลิกเดียว
+     */
+    function getItemTopic(item) {
+      const s = ((item.sender || '') + ' ' + (item.originalSubject || '') + ' ' + (item.summaryTitle || '')).toLowerCase();
+      if (/studentloan|กยศ|sheerid|ศึกษา|วิทยาลัย|มหาวิทยาลัย|gemini pro|นักศึกษา/i.test(s)) return 'education';
+      if (/kbank|kasikorn|k plus|make by kbank|krungthai|bualuang|bangkokbank|krungsri|truemoney|paysolutions|scb/i.test(s)) return 'banking';
+      if (/bitkub|zipmex|iq option|binance|coin/i.test(s)) return 'crypto';
+      if (/roblox|steam|nexus mods|netflix|disney\+|epic games|riot|genshin|unity/i.test(s)) return 'gaming';
+      if (/aliexpress|bolt|grab|trip\.com|m card|themall|lazada|shopee/i.test(s)) return 'shopping';
+      if (/google|meta|facebook|verify@x\.com|twitter|microsoft|discord|life360|cloudflare|figma|morphy|openai|ความปลอดภัย|เข้าสู่ระบบ|รหัสยืนยัน|otp/i.test(s)) return 'security';
+      return 'other';
+    }
+
+    function setTopicFilter(topic) {
+      state.selectedTopic = topic;
+      state.renderLimit = 40;
+      triggerPageTransition();
+      renderAll();
+    }
+
+    function loadMoreEmails() {
+      state.renderLimit += 40;
+      renderEmails();
+    }
+
+    function toggleShowAllUrgentQuick() {
+      state.showAllUrgentQuick = !state.showAllUrgentQuick;
+      renderAll();
+    }
+
     function toggleHideDone() {
       state.hideDone = !state.hideDone;
+      state.renderLimit = 40;
       document.getElementById('hideDoneLabel').textContent = 'ซ่อนที่ทำเสร็จ: ' + (state.hideDone ? 'เปิด' : 'ปิด');
       triggerPageTransition();
       renderEmails();
@@ -2247,7 +2300,7 @@
           count++;
         }
       });
-      localStorage.setItem('cmp_digests_v4_clean', JSON.stringify(state.digests));
+      saveDigestsCacheSafe();
       renderAll();
       showToast(count > 0 ? 'เคลียร์เมลโปรโมชัน ' + count + ' ฉบับเรียบร้อย!' : 'ไม่มีเมลโปรโมชันค้างในรอบนี้ครับ');
     }
@@ -2277,39 +2330,80 @@
       document.getElementById('progressFill').style.width = pct + '%';
       document.getElementById('progressPercent').textContent = pct + '% (' + doneCount + '/' + items.length + ')';
 
-      renderUrgentQuickChecklist(urgentItems);
+      renderUrgentQuickChecklist(urgentItems, items);
       renderAccountsStrip(items);
       renderEmails();
     }
 
-    function renderUrgentQuickChecklist(urgentItems) {
+    function renderUrgentQuickChecklist(urgentItems, allItems) {
       const box = document.getElementById('urgentQuickBox');
-      if (!urgentItems || urgentItems.length === 0) {
+      const totalAll = (allItems || []).length;
+      if (totalAll === 0) {
         box.style.display = 'none';
         return;
       }
       box.style.display = 'block';
 
-      const pendingCount = urgentItems.filter(function(i) { return !i.done; }).length;
-      let html = '<div class="urgent-quick-header">' +
+      // สรุปจำนวนตามหมวดเรื่องหลักเพื่อให้คริสกดเลือกดูเฉพาะเรื่องที่สนใจได้ทันที
+      const topicCounts = { all: totalAll, education: 0, security: 0, banking: 0, shopping: 0, crypto: 0, gaming: 0, other: 0 };
+      (allItems || []).forEach(function(it) {
+        const t = getItemTopic(it);
+        topicCounts[t] = (topicCounts[t] || 0) + 1;
+      });
+
+      const topicDefs = [
+        { id: 'all', label: 'ทุกหมวดเรื่อง (' + topicCounts.all + ')' },
+        { id: 'education', label: 'การเรียน & กยศ. (' + topicCounts.education + ')' },
+        { id: 'security', label: 'ความปลอดภัย & ล็อกอิน (' + topicCounts.security + ')' },
+        { id: 'banking', label: 'ธนาคาร & สลิปโอนเงิน (' + topicCounts.banking + ')' },
+        { id: 'shopping', label: 'ช้อปปิ้ง & เดินทาง (' + topicCounts.shopping + ')' },
+        { id: 'crypto', label: 'คริปโต & ลงทุน (' + topicCounts.crypto + ')' },
+        { id: 'gaming', label: 'เกม & สตรีมมิง (' + topicCounts.gaming + ')' },
+        { id: 'other', label: 'ข่าวสาร & โซเชียล (' + topicCounts.other + ')' }
+      ];
+
+      let topicBarHtml = '<div style="margin-bottom:12px; padding-bottom:10px; border-bottom:1.5px dashed var(--urgent-border);">' +
+        '<div style="font-weight:800; font-size:0.86rem; margin-bottom:8px; color:var(--text-main);">สรุปจัดกลุ่มตามเรื่อง (กดปุ่มเพื่อกรองดูเฉพาะเรื่องได้ทันที):</div>' +
+        '<div style="display:flex; flex-wrap:wrap; gap:6px;">' +
+        topicDefs.map(function(td) {
+          const isAct = state.selectedTopic === td.id;
+          return '<button type="button" class="btn btn-sm ' + (isAct ? 'btn-primary' : '') + '" onclick="setTopicFilter(\'' + td.id + '\')">' +
+            '<span>' + escapeHtml(td.label) + '</span>' +
+          '</button>';
+        }).join('') +
+        '</div></div>';
+
+      // คัดเฉพาะเรื่องสำคัญล่าสุดที่ไม่ใช่สลิปโอนเงินปกติขึ้นมาแสดงบนสุด 6 รายการ
+      const priorityUrgent = (urgentItems || []).filter(function(i) {
+        if (!i.actionItem) return false;
+        return !/โอนเงิน|จ่ายบิล|ชำระเงิน|ชำระค่า|เติมเงิน/i.test(i.summaryTitle);
+      });
+      const baseList = priorityUrgent.length > 0 ? priorityUrgent : (urgentItems || []);
+      const displayList = state.showAllUrgentQuick ? baseList.slice(0, 25) : baseList.slice(0, 6);
+
+      let html = topicBarHtml +
+        '<div class="urgent-quick-header">' +
         '<div class="urgent-quick-title">' +
           '<span class="urgent-pulse-dot"></span>' +
-          '<span>งานด่วนที่คริสต้องทำในรอบนี้ (' + (pendingCount > 0 ? 'เหลือ ' + pendingCount + ' งาน' : 'ทำครบทุกงานแล้ว!') + ')</span>' +
+          '<span>ไฮไลต์เรื่องสำคัญ/ด่วนล่าสุดที่ต้องตรวจสอบ (แสดง ' + displayList.length + ' รายการล่าสุด)</span>' +
         '</div>' +
+        (baseList.length > 6
+          ? '<button type="button" class="btn btn-sm" onclick="toggleShowAllUrgentQuick()">' + (state.showAllUrgentQuick ? 'ย่อเหลือ 6 รายการ' : 'ดูเพิ่ม (25 รายการล่าสุด)') + '</button>'
+          : '') +
         '</div>' +
         '<div class="urgent-quick-list">';
 
-      urgentItems.forEach(function(item) {
+      displayList.forEach(function(item) {
         const acc = getAccountMeta(item.account);
         html += '<div class="urgent-quick-item ' + (item.done ? 'done' : '') + '">' +
           '<div class="urgent-quick-top">' +
-            '<span class="account-badge" style="background:' + acc.color + '">' + escapeHtml(acc.label) + '</span>' +
+            '<span class="account-badge" style="background:' + acc.color + '">' + escapeHtml(acc.label) + ' • ' + escapeHtml(item.timestamp || '') + '</span>' +
             '<button type="button" class="btn btn-sm ' + (item.done ? 'btn-done-active' : 'btn-check-urgent') + '" onclick="toggleDone(\'' + item.id + '\')">' +
               '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>' +
               '<span>' + (item.done ? 'เสร็จแล้ว' : 'ติ๊กเสร็จทันที') + '</span>' +
             '</button>' +
           '</div>' +
-          '<div class="urgent-quick-text">' + highlightImportantText(item.actionItem || item.summaryTitle) + '</div>' +
+          '<div class="urgent-quick-text">' + highlightImportantText(item.summaryTitle + (item.actionItem ? ' — ' + item.actionItem : '')) + '</div>' +
         '</div>';
       });
 
@@ -2366,6 +2460,7 @@
       const filtered = items.filter(function(item) {
         if (state.selectedAccount !== 'all' && item.account !== state.selectedAccount) return false;
         if (state.selectedCategory !== 'all' && item.category !== state.selectedCategory) return false;
+        if (state.selectedTopic !== 'all' && getItemTopic(item) !== state.selectedTopic) return false;
         if (state.hideDone && item.done) return false;
         if (query) {
           const text = (item.summaryTitle + ' ' + item.originalSubject + ' ' + item.sender + ' ' + item.account + ' ' + (item.actionItem || '')).toLowerCase();
@@ -2377,24 +2472,23 @@
       const container = document.getElementById('emailListContainer');
       if (items.length === 0) {
         container.innerHTML = '<div class="empty-state">' +
-          '<p style="font-weight:800; font-size:1.05rem; margin-bottom:6px;">ลบอีเมลทดสอบออกทั้งหมดแล้ว • รอเชื่อมสิทธิ์อ่าน Gmail จริง</p>' +
-          '<p style="font-size:0.88rem; margin-bottom:14px;">กดปุ่มด้านล่างบนมือถือ Xiaomi 14 เพื่อคัดลอกโค้ดไปวางใน script.google.com (ไม่ต้องเปิดยืนยัน 2 ขั้นตอน)</p>' +
-          '<div style="display:flex; gap:8px; justify-content:center; flex-wrap:wrap;">' +
-            '<button type="button" class="btn btn-primary" onclick="copyRepoFile(\'Code.gs\')">1. คัดลอกโค้ด Code.gs (เมลหลัก)</button>' +
-            '<a href="https://script.google.com/home/start" target="_blank" rel="noopener" class="btn">2. เปิด script.google.com</a>' +
-          '</div>' +
+          '<p style="font-weight:800; font-size:1.05rem; margin-bottom:6px;">กำลังดึงข้อมูลสรุปอีเมลจริงจาก Google Sheet...</p>' +
+          '<p style="font-size:0.88rem; margin-bottom:14px;">หากข้อมูลยังไม่แสดง กดปุ่ม "ดึงเมลใหม่" ด้านบนได้เลยครับคริส</p>' +
           '</div>';
         return;
       }
       if (filtered.length === 0) {
         container.innerHTML = '<div class="empty-state">' +
           '<p style="font-weight:800; font-size:1.05rem; margin-bottom:4px;">ไม่พบรายการอีเมลในตัวกรองนี้</p>' +
-          '<p style="font-size:0.88rem;">ลองกดปุ่ม "ทั้งหมด" หรือสลับดูบัญชีอื่นได้เลยครับคริส</p>' +
+          '<p style="font-size:0.88rem;">ลองกดปุ่ม "ทุกหมวดเรื่อง" หรือ "ทั้งหมด" ได้เลยครับคริส</p>' +
           '</div>';
         return;
       }
 
-      container.innerHTML = filtered.map(function(item, index) {
+      const visibleItems = filtered.slice(0, state.renderLimit || 40);
+      const remaining = filtered.length - visibleItems.length;
+
+      const cardsHtml = visibleItems.map(function(item, index) {
         const accInfo = getAccountMeta(item.account);
         const badgeLabel = item.category === 'urgent'
           ? 'สำคัญด่วน • ต้องรีบดู'
@@ -2413,7 +2507,7 @@
             '</div>'
           : '';
 
-        const delayMs = index * 55;
+        const delayMs = Math.min(index, 12) * 35;
 
         return '<article class="email-card priority-' + item.category + (item.done ? ' is-done' : '') + '" style="animation-delay:' + delayMs + 'ms;">' +
           '<div class="card-top">' +
@@ -2451,6 +2545,16 @@
           '</div>' +
         '</article>';
       }).join('');
+
+      const loadMoreHtml = remaining > 0
+        ? '<div style="text-align:center; padding:14px 0;">' +
+            '<button type="button" class="btn btn-primary" onclick="loadMoreEmails()">' +
+              '<span>แสดงเพิ่มอีก 40 ฉบับ (แสดงแล้ว ' + visibleItems.length + ' จาก ' + filtered.length + ' ฉบับ)</span>' +
+            '</button>' +
+          '</div>'
+        : '';
+
+      container.innerHTML = cardsHtml + loadMoreHtml;
     }
 
     function toggleDone(itemId) {
@@ -2459,7 +2563,7 @@
       const target = digest.items.find(function(i) { return i.id === itemId; });
       if (target) {
         target.done = !target.done;
-        localStorage.setItem('cmp_digests_v4_clean', JSON.stringify(state.digests));
+        saveDigestsCacheSafe();
         renderAll();
         showToast(target.done ? 'ติ๊กเสร็จเรียบร้อย!' : 'ย้ายกลับมาเป็นรอดำเนินการ');
       }
@@ -2537,7 +2641,7 @@
               btn.classList.remove('spinning');
               if (res && res.success && res.digest && res.digest.slot) {
                 state.digests[res.digest.slot] = res.digest;
-                localStorage.setItem('cmp_digests_v4_clean', JSON.stringify(state.digests));
+                saveDigestsCacheSafe();
                 triggerPageTransition();
                 renderAll();
                 showToast('ซิงก์และอัปเดตข้อมูลสรุปครบทุกบัญชีแล้ว!');
@@ -2567,21 +2671,21 @@
       document.getElementById('discordPreviewTime').textContent = digest.slot;
       document.getElementById('discordPreviewHeadline').textContent =
         urgent.length > 0
-          ? '🔔 สรุปอีเมล' + digest.slotTitle + ' — มีเมลด่วน ' + urgent.length + ' ฉบับที่คริสควรดูครับ'
+          ? '🔔 สรุปอีเมล' + digest.slotTitle + ' — มีเมลสำคัญ/ด่วน ' + urgent.length + ' ฉบับ (แสดง 6 รายการล่าสุด)'
           : '✅ สรุปอีเมล' + digest.slotTitle + ' — ไม่มีเมลด่วน';
       document.getElementById('discordPreviewTitle').textContent =
         (digest.slot === '05:00' ? '🌅 ' : '🌇 ') + 'สรุปอีเมล' + digest.slotTitle + ' • ' + digest.date;
       document.getElementById('discordPreviewDesc').textContent = digest.overview;
 
       document.getElementById('discordPreviewUrgent').textContent = urgent.length > 0
-        ? urgent.map(function(u) {
-            return '• [' + u.account + '] ' + u.summaryTitle + (u.actionItem ? '\n  ↳ ต้องทำ: ' + u.actionItem : '');
+        ? urgent.slice(0, 6).map(function(u) {
+            return '• [' + (u.timestamp || '') + '] ' + u.summaryTitle + (u.actionItem ? '\n  ↳ ต้องทำ: ' + u.actionItem : '');
           }).join('\n')
         : 'ไม่มีอีเมลด่วน';
 
       document.getElementById('discordPreviewGeneral').textContent = general.length > 0
-        ? general.map(function(g) {
-            return '• [' + g.account + '] ' + g.summaryTitle;
+        ? general.slice(0, 6).map(function(g) {
+            return '• [' + (g.timestamp || '') + '] ' + g.summaryTitle;
           }).join('\n')
         : 'ไม่มีแจ้งเตือนทั่วไป';
 
@@ -2611,29 +2715,29 @@
 
       const payload = {
         username: 'Chris Mail Pulse',
-        content: '🔔 **สรุปอีเมล' + digest.slotTitle + '** — มีเมลด่วน **' + urgent.length + ' ฉบับ** ครับคริส',
+        content: '🔔 **สรุปอีเมล' + digest.slotTitle + '** — รวมทั้งหมด **' + items.length + ' ฉบับ** (สำคัญ/ด่วน **' + urgent.length + ' ฉบับ**) ครับคริส',
         embeds: [
           {
             title: (digest.slot === '05:00' ? '🌅 ' : '🌇 ') + 'สรุปอีเมล' + digest.slotTitle + ' • ' + digest.date,
-            description: digest.overview,
+            description: String(digest.overview || '').slice(0, 1800),
             color: urgent.length > 0 ? 14427686 : 2450411,
             fields: [
               {
-                name: '🚨 สำคัญ / ต้องจัดการ (' + urgent.length + ' ฉบับ)',
+                name: '🚨 สำคัญ / ด่วนล่าสุด (แสดง 6 จาก ' + urgent.length + ' ฉบับ)',
                 value: urgent.length > 0
-                  ? urgent.map(function(u) { return '• **[' + u.account + ']** ' + u.summaryTitle + (u.actionItem ? '\n  ↳ **ต้องทำ:** ' + u.actionItem : ''); }).join('\n')
+                  ? urgent.slice(0, 6).map(function(u) { return '• **[' + (u.timestamp || u.account) + ']** ' + u.summaryTitle + (u.actionItem ? '\n  ↳ **ต้องทำ:** ' + u.actionItem : ''); }).join('\n').slice(0, 1000)
                   : 'ไม่มีอีเมลด่วน'
               },
               {
-                name: '📌 ทั่วไป / อัปเดตระบบ (' + general.length + ' ฉบับ)',
+                name: '📌 ทั่วไป / อัปเดตระบบล่าสุด (แสดง 6 จาก ' + general.length + ' ฉบับ)',
                 value: general.length > 0
-                  ? general.map(function(g) { return '• **[' + g.account + ']** ' + g.summaryTitle; }).join('\n')
+                  ? general.slice(0, 6).map(function(g) { return '• **[' + (g.timestamp || g.account) + ']** ' + g.summaryTitle; }).join('\n').slice(0, 1000)
                   : 'ไม่มีแจ้งเตือนทั่วไป'
               },
               {
                 name: '🏷️ โปรโมชัน (' + promo.length + ' ฉบับ)',
                 value: promo.length > 0
-                  ? 'ยุบรวม ' + promo.length + ' ฉบับ (' + promo.map(function(p) { return p.summaryTitle; }).join(', ') + ')'
+                  ? 'ยุบรวม ' + promo.length + ' ฉบับ (ล่าสุด: ' + promo.slice(0, 4).map(function(p) { return p.summaryTitle; }).join(', ').slice(0, 800) + ')'
                   : 'ไม่มีโปรโมชัน'
               }
             ],
@@ -2749,9 +2853,9 @@
             res.digests.forEach(function(d) {
               state.digests[d.slot || '05:00'] = d;
             });
-            localStorage.setItem('cmp_digests_v4_clean', JSON.stringify(state.digests));
+            saveDigestsCacheSafe();
             renderAll();
-            showToast('ซิงก์ข้อมูลอีเมลจริงจาก Google Apps Script สำเร็จ!');
+            showToast('ซิงก์ข้อมูลอีเมลจริง ' + ((state.digests[state.currentSlot] && state.digests[state.currentSlot].items) || []).length + ' ฉบับสำเร็จ!');
           }
         })
         .catch(function() {});

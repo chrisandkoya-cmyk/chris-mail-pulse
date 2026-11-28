@@ -804,7 +804,7 @@ function getDashboardData() {
     const digests = [];
 
     if (lastRow > 1) {
-      const startRow = Math.max(2, lastRow - 149);
+      const startRow = 2;
       const numRows = lastRow - startRow + 1;
       const values = sheet.getRange(startRow, 1, numRows, 5).getValues();
       const grouped = {};
