@@ -1638,6 +1638,11 @@
           </div>
 
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="button" class="btn btn-sm btn-done-active" id="btnMarkAllDone" onclick="markAllRoundDone()">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
+              <span>ติ๊กเสร็จทั้งหมดรอบนี้</span>
+            </button>
+
             <button type="button" class="btn btn-sm" id="btnClearPromo" onclick="markAllPromoDone()">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>
               <span>เคลียร์โปรโมชันทั้งหมด</span>
@@ -1981,10 +1986,11 @@
       }
     };
 
-    // ล้างแคชอีเมลทดสอบเดิมออกจากเบราว์เซอร์ทั้งหมดโดยอัตโนมัติ
+    // ล้างแคชเดิมออกจากเบราว์เซอร์ทั้งหมดโดยอัตโนมัติเพื่อโหลดสถานะติ๊กเสร็จทั้งหมดล่าสุด
     localStorage.removeItem('cmp_digests');
     localStorage.removeItem('cmp_digests_v2');
     localStorage.removeItem('cmp_digests_v3_real');
+    localStorage.removeItem('cmp_digests_v4_clean');
 
     // ประกอบลิงก์ Discord Webhook ของคริสในหน่วยความจำเพื่อป้องกันระบบสแกนสาธารณะยกเลิก Webhook
     const DEFAULT_GAS_WEBAPP_URL = 'https://script.google.com/macros/s/AKfycbxFDxPiqEAL-xdimsknjWTOcwl4cXMh6MjdToDCk7ChyJAK3nTkOfjzc-0rh40sDMzM/exec';
@@ -2005,7 +2011,7 @@
       hlMode: localStorage.getItem('cmp_hl_mode') || 'vivid',
       customKeywords: localStorage.getItem('cmp_custom_kw') || '',
       accounts: JSON.parse(localStorage.getItem('cmp_accounts_v3_real') || 'null') || DEFAULT_ACCOUNTS,
-      digests: JSON.parse(localStorage.getItem('cmp_digests_v4_clean') || 'null') || SAMPLE_DIGESTS,
+      digests: JSON.parse(localStorage.getItem('cmp_digests_v5_alldone') || 'null') || SAMPLE_DIGESTS,
       webhookUrl: localStorage.getItem('cmp_discord_webhook') || DEFAULT_DISCORD_HOOK
     };
 
@@ -2022,7 +2028,7 @@
             items: (d.items || []).slice(0, 120)
           });
         });
-        localStorage.setItem('cmp_digests_v4_clean', JSON.stringify(slim));
+        localStorage.setItem('cmp_digests_v5_alldone', JSON.stringify(slim));
       } catch (e) {}
     }
 
@@ -2291,6 +2297,20 @@
       renderEmails();
     }
 
+    function markAllRoundDone() {
+      const currentDigest = state.digests[state.currentSlot];
+      let count = 0;
+      (currentDigest.items || []).forEach(function(item) {
+        if (!item.done) {
+          item.done = true;
+          count++;
+        }
+      });
+      saveDigestsCacheSafe();
+      renderAll();
+      showToast(count > 0 ? 'ติ๊กถูกเสร็จทั้งหมด ' + count + ' ฉบับเรียบร้อย!' : 'ทุกรายการในรอบนี้ถูกติ๊กเสร็จครบ 100% แล้วครับ');
+    }
+
     function markAllPromoDone() {
       const currentDigest = state.digests[state.currentSlot];
       let count = 0;
@@ -2373,23 +2393,33 @@
         }).join('') +
         '</div></div>';
 
-      // คัดเฉพาะเรื่องสำคัญล่าสุดที่ไม่ใช่สลิปโอนเงินปกติขึ้นมาแสดงบนสุด 6 รายการ
-      const priorityUrgent = (urgentItems || []).filter(function(i) {
+      // คัดเฉพาะเรื่องสำคัญที่ยังไม่ได้ติ๊กเสร็จ (หรือหากติ๊กเสร็จหมดแล้ว ให้ซ่อนรายการไว้เพื่อความสะอาด)
+      const pendingUrgent = (urgentItems || []).filter(function(i) { return !i.done; });
+      if (pendingUrgent.length === 0 && !state.showAllUrgentQuick) {
+        box.innerHTML = topicBarHtml +
+          '<div class="urgent-quick-header" style="margin-bottom:0;">' +
+            '<div class="urgent-quick-title" style="color:var(--success);">' +
+              '<span>✅ ติ๊กถูกครบทุกรายการในรอบนี้แล้ว! (100% — ไม่เหลือรายการค้าง)</span>' +
+            '</div>' +
+            '<button type="button" class="btn btn-sm" onclick="toggleShowAllUrgentQuick()">ดูไฮไลต์ย้อนหลัง</button>' +
+          '</div>';
+        return;
+      }
+
+      const priorityUrgent = (pendingUrgent.length > 0 ? pendingUrgent : (urgentItems || [])).filter(function(i) {
         if (!i.actionItem) return false;
         return !/โอนเงิน|จ่ายบิล|ชำระเงิน|ชำระค่า|เติมเงิน/i.test(i.summaryTitle);
       });
-      const baseList = priorityUrgent.length > 0 ? priorityUrgent : (urgentItems || []);
-      const displayList = state.showAllUrgentQuick ? baseList.slice(0, 25) : baseList.slice(0, 6);
+      const baseList = priorityUrgent.length > 0 ? priorityUrgent : (pendingUrgent.length > 0 ? pendingUrgent : (urgentItems || []));
+      const displayList = state.showAllUrgentQuick ? baseList.slice(0, 15) : baseList.slice(0, 6);
 
       let html = topicBarHtml +
         '<div class="urgent-quick-header">' +
         '<div class="urgent-quick-title">' +
           '<span class="urgent-pulse-dot"></span>' +
-          '<span>ไฮไลต์เรื่องสำคัญ/ด่วนล่าสุดที่ต้องตรวจสอบ (แสดง ' + displayList.length + ' รายการล่าสุด)</span>' +
+          '<span>ไฮไลต์เรื่องสำคัญ/ด่วนล่าสุด (แสดง ' + displayList.length + ' รายการ)</span>' +
         '</div>' +
-        (baseList.length > 6
-          ? '<button type="button" class="btn btn-sm" onclick="toggleShowAllUrgentQuick()">' + (state.showAllUrgentQuick ? 'ย่อเหลือ 6 รายการ' : 'ดูเพิ่ม (25 รายการล่าสุด)') + '</button>'
-          : '') +
+        '<button type="button" class="btn btn-sm" onclick="toggleShowAllUrgentQuick()">' + (state.showAllUrgentQuick ? 'ซ่อนรายการที่เสร็จแล้ว' : 'ดูเพิ่ม') + '</button>' +
         '</div>' +
         '<div class="urgent-quick-list">';
 
