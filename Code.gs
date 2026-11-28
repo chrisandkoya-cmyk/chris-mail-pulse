@@ -10,7 +10,7 @@ const DEFAULT_CONFIG = {
   PRIMARY_EMAIL: 'noname04581@gmail.com',
   DEFAULT_SPREADSHEET_ID: '1qNuRcZ0X_nNajV_cq4_hYWWfLnJkTTyiNsAYARchXWk',
   DEFAULT_DASHBOARD_URL: 'https://chrisandkoya-cmyk.github.io/chris-mail-pulse/',
-  GEMINI_MODEL: 'gemini-2.5-flash',
+  GEMINI_MODEL: 'gemini-3.5-flash-lite',
   LOOKBACK_HOURS: 14,
   MAX_EMAILS_PER_RUN: 40,
   TIMEZONE: 'Asia/Bangkok'
@@ -39,6 +39,16 @@ function doGet(e) {
   if (e && e.parameter && e.parameter.api === 'data') {
     const payload = getDashboardData();
     return ContentService.createTextOutput(JSON.stringify(payload))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+  if (e && e.parameter && e.parameter.api === 'sync') {
+    const digest = triggerManualSync(e.parameter.slot || '');
+    return ContentService.createTextOutput(JSON.stringify({ success: true, digest: digest }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+  if (e && e.parameter && e.parameter.api === 'syncAll') {
+    const result = syncAllEmailsOnce(e.parameter.slot || '05:00');
+    return ContentService.createTextOutput(JSON.stringify(result))
       .setMimeType(ContentService.MimeType.JSON);
   }
 
@@ -260,25 +270,44 @@ function summarizeWithGemini(emails, apiKey, slotTitle) {
     }))
   ].join('\n');
 
-  const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + DEFAULT_CONFIG.GEMINI_MODEL + ':generateContent?key=' + encodeURIComponent(apiKey);
   const payload = {
-    contents: [{ parts: [{ text: promptText }] }],
+    contents: [{ role: 'user', parts: [{ text: promptText }] }],
     generationConfig: {
-      temperature: 0.2,
       responseMimeType: 'application/json'
     }
   };
 
   try {
-    const response = UrlFetchApp.fetch(url, {
-      method: 'post',
-      contentType: 'application/json',
-      payload: JSON.stringify(payload),
-      muteHttpExceptions: true
-    });
+    const endpoints = [
+      'https://generativelanguage.googleapis.com/v1beta/models/' + DEFAULT_CONFIG.GEMINI_MODEL + ':generateContent',
+      'https://aiplatform.googleapis.com/v1/publishers/google/models/' + DEFAULT_CONFIG.GEMINI_MODEL + ':generateContent'
+    ];
+    let json = null;
+    let lastErr = '';
+    for (let i = 0; i < endpoints.length; i++) {
+      const response = UrlFetchApp.fetch(endpoints[i], {
+        method: 'post',
+        contentType: 'application/json',
+        headers: { 'x-goog-api-key': apiKey },
+        payload: JSON.stringify(payload),
+        muteHttpExceptions: true
+      });
+      const bodyText = response.getContentText();
+      try {
+        const parsedBody = JSON.parse(bodyText);
+        if (parsedBody && parsedBody.candidates && parsedBody.candidates[0]) {
+          json = parsedBody;
+          break;
+        }
+        lastErr = (parsedBody && parsedBody.error && parsedBody.error.message) || ('HTTP ' + response.getResponseCode());
+      } catch (e) {
+        lastErr = 'HTTP ' + response.getResponseCode() + ': ' + bodyText.substring(0, 120);
+      }
+      if (apiKey.indexOf('AQ.') !== 0) break;
+    }
+    if (!json) throw new Error(lastErr || 'No candidates returned');
 
-    const json = JSON.parse(response.getContentText());
-    const rawText = json.candidates[0].content.parts[0].text;
+    const rawText = json.candidates[0].content.parts[0].text.replace(/^\s*```json\s*/i, '').replace(/\s*```\s*$/, '');
     const parsed = JSON.parse(rawText);
 
     const byId = {};
@@ -469,14 +498,266 @@ function saveDigestToSheet(digestRecord) {
   try {
     const ss = getOrCreateDatabaseSheet();
     const sheet = ss.getSheetByName('Digests');
-    sheet.appendRow([
-      digestRecord.id,
-      digestRecord.date,
-      digestRecord.slot,
-      digestRecord.createdAt,
-      JSON.stringify(digestRecord)
-    ]);
+    const fullStr = JSON.stringify(digestRecord);
+    if (fullStr.length <= 44000) {
+      sheet.appendRow([
+        digestRecord.id,
+        digestRecord.date,
+        digestRecord.slot,
+        digestRecord.createdAt,
+        fullStr
+      ]);
+      return;
+    }
+
+    const items = digestRecord.items || [];
+    const chunks = [];
+    let current = [];
+    let currentLen = 600;
+    for (let i = 0; i < items.length; i++) {
+      const itemStr = JSON.stringify(items[i]);
+      if (current.length > 0 && currentLen + itemStr.length > 40000) {
+        chunks.push(current);
+        current = [];
+        currentLen = 600;
+      }
+      current.push(items[i]);
+      currentLen += itemStr.length + 2;
+    }
+    if (current.length > 0 || chunks.length === 0) chunks.push(current);
+
+    for (let c = 0; c < chunks.length; c++) {
+      const chunkPayload = {
+        id: digestRecord.id,
+        date: digestRecord.date,
+        slot: digestRecord.slot,
+        slotTitle: digestRecord.slotTitle,
+        createdAt: digestRecord.createdAt,
+        overview: digestRecord.overview,
+        chunkIndex: c,
+        chunkTotal: chunks.length,
+        items: chunks[c]
+      };
+      sheet.appendRow([
+        digestRecord.id,
+        digestRecord.date,
+        digestRecord.slot,
+        digestRecord.createdAt,
+        JSON.stringify(chunkPayload)
+      ]);
+    }
   } catch (e) {}
+}
+
+/**
+ * ดึงอีเมลทั้งหมดในกล่องจดหมาย (เฉพาะครั้งแรก) มาสรุปด้วย Gemini ทีละชุดแบบไม่ติด Timeout และไม่เกินลิมิต Sheet
+ */
+function syncAllEmailsOnce(slotLabel) {
+  clearSyncAllContinuationTriggers_();
+  const slot = slotLabel || '05:00';
+  const slotTitle = slot === '05:00' ? 'รอบเช้า (05:00 น.) — ดึงครบทุกฉบับครั้งแรก' : 'รอบเย็น (18:00 น.) — ดึงครบทุกฉบับครั้งแรก';
+  const now = new Date();
+  const state = {
+    digestId: 'digest_all_' + now.getTime(),
+    date: Utilities.formatDate(now, DEFAULT_CONFIG.TIMEZONE, 'yyyy-MM-dd'),
+    slot: slot,
+    slotTitle: slotTitle,
+    createdAt: Utilities.formatDate(now, DEFAULT_CONFIG.TIMEZONE, 'yyyy-MM-dd HH:mm'),
+    nextOffset: 0,
+    nextChunkIndex: 1,
+    totalProcessed: 0,
+    urgentCount: 0,
+    generalCount: 0,
+    promoCount: 0,
+    sampleUrgent: []
+  };
+  PropertiesService.getScriptProperties().setProperty('SYNC_ALL_STATE', JSON.stringify(state));
+  return runSyncAllBatch_(state);
+}
+
+/**
+ * ทำงานต่ออัตโนมัติกรณีมีอีเมลหลายร้อยฉบับจนต้องแบ่งรอบ (จะลบ Trigger ตัวเองเมื่อจบ 100%)
+ */
+function continueSyncAllEmails() {
+  clearSyncAllContinuationTriggers_();
+  const props = PropertiesService.getScriptProperties();
+  const raw = props.getProperty('SYNC_ALL_STATE');
+  if (!raw) return { success: true, done: true, message: 'ไม่มีงานดึงเมลค้างอยู่' };
+  const state = JSON.parse(raw);
+  return runSyncAllBatch_(state);
+}
+
+function clearSyncAllContinuationTriggers_() {
+  const triggers = ScriptApp.getProjectTriggers();
+  triggers.forEach(function(t) {
+    if (t.getHandlerFunction() === 'continueSyncAllEmails') {
+      ScriptApp.deleteTrigger(t);
+    }
+  });
+}
+
+function runSyncAllBatch_(state) {
+  const startedAt = new Date().getTime();
+  const TIME_BUDGET_MS = 230000;
+  const BATCH_SIZE = 30;
+  const config = getAppConfig();
+  const myPrimaryEmail = Session.getActiveUser().getEmail() || DEFAULT_CONFIG.PRIMARY_EMAIL;
+  const ss = getOrCreateDatabaseSheet();
+  const sheet = ss.getSheetByName('Digests');
+  let reachedEnd = false;
+
+  while (true) {
+    const threads = GmailApp.search('-in:trash -in:spam', state.nextOffset, BATCH_SIZE);
+    if (!threads || threads.length === 0) {
+      reachedEnd = true;
+      break;
+    }
+
+    const batchEmails = [];
+    for (let i = 0; i < threads.length; i++) {
+      const thread = threads[i];
+      const messages = thread.getMessages();
+      const msg = messages[messages.length - 1];
+      const targetAccount = detectTargetAccount(msg, myPrimaryEmail);
+      const plainBody = (msg.getPlainBody() || '').replace(/\s+/g, ' ').trim().substring(0, 500);
+      batchEmails.push({
+        id: msg.getId(),
+        threadId: thread.getId(),
+        account: targetAccount,
+        sender: msg.getFrom(),
+        subject: msg.getSubject() || '(ไม่มีหัวข้อ)',
+        snippet: plainBody,
+        timestamp: Utilities.formatDate(msg.getDate(), DEFAULT_CONFIG.TIMEZONE, 'dd/MM/yy HH:mm'),
+        gmailUrl: 'https://mail.google.com/mail/u/0/#inbox/' + thread.getId()
+      });
+    }
+
+    const aiResult = summarizeWithGemini(batchEmails, config.geminiApiKey, state.slotTitle);
+    const items = aiResult.items || [];
+
+    items.forEach(function(it) {
+      if (it.category === 'urgent') {
+        state.urgentCount++;
+        if (state.sampleUrgent.length < 5) state.sampleUrgent.push(it);
+      } else if (it.category === 'promo') {
+        state.promoCount++;
+      } else {
+        state.generalCount++;
+      }
+    });
+
+    state.totalProcessed += items.length;
+    state.nextOffset += threads.length;
+
+    const overviewNow = 'สรุปอีเมลทั้งหมดในกล่องจดหมายแล้ว ' + state.totalProcessed + ' ฉบับ (สำคัญ/ด่วน ' + state.urgentCount + ' • ทั่วไป ' + state.generalCount + ' • โปรโมชัน ' + state.promoCount + ')';
+    const chunkRecord = {
+      id: state.digestId,
+      date: state.date,
+      slot: state.slot,
+      slotTitle: state.slotTitle,
+      createdAt: Utilities.formatDate(new Date(), DEFAULT_CONFIG.TIMEZONE, 'yyyy-MM-dd HH:mm'),
+      overview: overviewNow,
+      chunkIndex: state.nextChunkIndex++,
+      items: items
+    };
+    saveDigestToSheet(chunkRecord);
+
+    if (threads.length < BATCH_SIZE) {
+      reachedEnd = true;
+      break;
+    }
+
+    if (new Date().getTime() - startedAt > TIME_BUDGET_MS) {
+      break;
+    }
+    Utilities.sleep(300);
+  }
+
+  const props = PropertiesService.getScriptProperties();
+  if (!reachedEnd) {
+    props.setProperty('SYNC_ALL_STATE', JSON.stringify(state));
+    ScriptApp.newTrigger('continueSyncAllEmails')
+      .timeBased()
+      .after(30 * 1000)
+      .create();
+    return {
+      success: true,
+      done: false,
+      digestId: state.digestId,
+      processedSoFar: state.totalProcessed,
+      nextOffset: state.nextOffset,
+      urgentCount: state.urgentCount,
+      generalCount: state.generalCount,
+      promoCount: state.promoCount,
+      message: 'สรุปไปแล้ว ' + state.totalProcessed + ' ฉบับ และตั้งรอบต่อเนื่องอัตโนมัติในอีก 30 วินาทีจนกว่าจะครบทุกฉบับ'
+    };
+  }
+
+  // รวมอีเมลค้างใน RawInbox (ถ้ามี)
+  const extraRaw = consumeExternalCollectorEmails();
+  if (extraRaw.length > 0) {
+    const extraAi = summarizeWithGemini(extraRaw, config.geminiApiKey, state.slotTitle);
+    const extraItems = extraAi.items || [];
+    extraItems.forEach(function(it) {
+      if (it.category === 'urgent') state.urgentCount++;
+      else if (it.category === 'promo') state.promoCount++;
+      else state.generalCount++;
+    });
+    state.totalProcessed += extraItems.length;
+    saveDigestToSheet({
+      id: state.digestId,
+      date: state.date,
+      slot: state.slot,
+      slotTitle: state.slotTitle,
+      createdAt: Utilities.formatDate(new Date(), DEFAULT_CONFIG.TIMEZONE, 'yyyy-MM-dd HH:mm'),
+      overview: 'สรุปอีเมลทั้งหมดครบทุกฉบับจำนวน ' + state.totalProcessed + ' ฉบับ',
+      chunkIndex: state.nextChunkIndex++,
+      items: extraItems
+    });
+  }
+
+  const finalOverview = 'สรุปอีเมลทั้งหมดในกล่องจดหมายครบทุกฉบับแล้ว จำนวน ' + state.totalProcessed + ' ฉบับ (สำคัญ/ด่วน ' + state.urgentCount + ' ฉบับ • ทั่วไป ' + state.generalCount + ' ฉบับ • โปรโมชัน ' + state.promoCount + ' ฉบับ)';
+  // เขียนแถวสรุปหัวเรื่อง (chunkIndex 0) เพื่ออัปเดต overview สุดท้าย
+  sheet.appendRow([
+    state.digestId,
+    state.date,
+    state.slot,
+    Utilities.formatDate(new Date(), DEFAULT_CONFIG.TIMEZONE, 'yyyy-MM-dd HH:mm'),
+    JSON.stringify({
+      id: state.digestId,
+      date: state.date,
+      slot: state.slot,
+      slotTitle: state.slotTitle,
+      createdAt: Utilities.formatDate(new Date(), DEFAULT_CONFIG.TIMEZONE, 'yyyy-MM-dd HH:mm'),
+      overview: finalOverview,
+      chunkIndex: 0,
+      items: []
+    })
+  ]);
+
+  if (config.discordWebhookUrl) {
+    sendDiscordDigest(config.discordWebhookUrl, {
+      slot: state.slot,
+      slotTitle: state.slotTitle,
+      date: state.date,
+      overview: finalOverview,
+      items: state.sampleUrgent
+    }, config.dashboardUrl);
+  }
+
+  props.deleteProperty('SYNC_ALL_STATE');
+  clearSyncAllContinuationTriggers_();
+
+  return {
+    success: true,
+    done: true,
+    digestId: state.digestId,
+    totalProcessed: state.totalProcessed,
+    urgentCount: state.urgentCount,
+    generalCount: state.generalCount,
+    promoCount: state.promoCount,
+    overview: finalOverview
+  };
 }
 
 /**
@@ -523,14 +804,66 @@ function getDashboardData() {
     const digests = [];
 
     if (lastRow > 1) {
-      const startRow = Math.max(2, lastRow - 14);
+      const startRow = Math.max(2, lastRow - 149);
       const numRows = lastRow - startRow + 1;
       const values = sheet.getRange(startRow, 1, numRows, 5).getValues();
-      for (let i = values.length - 1; i >= 0; i--) {
+      const grouped = {};
+      const order = [];
+      for (let i = 0; i < values.length; i++) {
         try {
-          digests.push(JSON.parse(values[i][4]));
+          const rec = JSON.parse(values[i][4]);
+          if (!rec || !rec.id) continue;
+          if (!grouped[rec.id]) {
+            grouped[rec.id] = {
+              id: rec.id,
+              date: rec.date,
+              slot: rec.slot || '05:00',
+              slotTitle: rec.slotTitle || '',
+              createdAt: rec.createdAt || '',
+              overview: rec.overview || '',
+              chunks: []
+            };
+            order.push(rec.id);
+          }
+          if (rec.overview) grouped[rec.id].overview = rec.overview;
+          if (rec.createdAt) grouped[rec.id].createdAt = rec.createdAt;
+          if (rec.slotTitle) grouped[rec.id].slotTitle = rec.slotTitle;
+          grouped[rec.id].chunks.push({
+            idx: typeof rec.chunkIndex === 'number' ? rec.chunkIndex : grouped[rec.id].chunks.length,
+            items: rec.items || []
+          });
         } catch (err) {}
       }
+
+      const latestBySlot = {};
+      order.forEach(function(id) {
+        const g = grouped[id];
+        g.chunks.sort(function(a, b) { return a.idx - b.idx; });
+        const seen = {};
+        const mergedItems = [];
+        g.chunks.forEach(function(ch) {
+          ch.items.forEach(function(it) {
+            const key = it.id || (it.originalSubject + '_' + it.timestamp);
+            if (!seen[key]) {
+              seen[key] = true;
+              mergedItems.push(it);
+            }
+          });
+        });
+        latestBySlot[g.slot] = {
+          id: g.id,
+          date: g.date,
+          slot: g.slot,
+          slotTitle: g.slotTitle,
+          createdAt: g.createdAt,
+          overview: g.overview,
+          items: mergedItems
+        };
+      });
+
+      Object.keys(latestBySlot).forEach(function(s) {
+        digests.push(latestBySlot[s]);
+      });
     }
 
     return {

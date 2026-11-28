@@ -1632,7 +1632,7 @@
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
                 <path d="m12 3-1.912 5.813a2 2 0 0 1-1.275 1.275L3 12l5.813 1.912a2 2 0 0 1 1.275 1.275L12 21l1.912-5.813a2 2 0 0 1 1.275-1.275L21 12l-5.813-1.912a2 2 0 0 1-1.275-1.275L12 3Z" />
               </svg>
-              <span>สรุปภาพรวมโดย Gemini 2.5 Flash</span>
+              <span>สรุปภาพรวมโดย Gemini 3.5 Flash-Lite</span>
             </span>
             <span id="digestTimestamp" class="time-label">อัปเดตล่าสุด วันนี้ 05:00 น.</span>
           </div>
@@ -1987,6 +1987,7 @@
     localStorage.removeItem('cmp_digests_v3_real');
 
     // ประกอบลิงก์ Discord Webhook ของคริสในหน่วยความจำเพื่อป้องกันระบบสแกนสาธารณะยกเลิก Webhook
+    const DEFAULT_GAS_WEBAPP_URL = 'https://script.google.com/macros/s/AKfycbxFDxPiqEAL-xdimsknjWTOcwl4cXMh6MjdToDCk7ChyJAK3nTkOfjzc-0rh40sDMzM/exec';
     const DEFAULT_DISCORD_HOOK = ['https://dis', 'cord.com/api/web', 'hooks/1575704378180899008/', 'Ejf6D-agzV0Xew-A4vHIaUkP5gvKdZ0m', 'QWaIjm1HJh1MM2vNQxOyFn8JUevgsK-nYDrl'].join('');
 
     let state = {
@@ -2184,7 +2185,7 @@
           }
         }).getDashboardData();
       } else {
-        const savedGasUrl = localStorage.getItem('cmp_gas_webapp_url');
+        const savedGasUrl = localStorage.getItem('cmp_gas_webapp_url') || DEFAULT_GAS_WEBAPP_URL;
         if (savedGasUrl) fetchFromExternalGasUrl(savedGasUrl);
       }
 
@@ -2507,7 +2508,7 @@
       const btn = document.getElementById('btnSyncNow');
       btn.disabled = true;
       btn.classList.add('spinning');
-      showToast('กำลังดึงอีเมลจากทุกบัญชีและสรุปด้วย Gemini 2.5 Flash...');
+      showToast('กำลังดึงอีเมลจากทุกบัญชีและสรุปด้วย Gemini 3.5 Flash-Lite...');
 
       if (typeof google !== 'undefined' && google.script && google.script.run) {
         google.script.run.withSuccessHandler(function(newDigest) {
@@ -2525,14 +2526,35 @@
           showToast('เกิดข้อผิดพลาดในการซิงก์ข้อมูล');
         }).triggerManualSync(state.currentSlot);
       } else {
-        setTimeout(function() {
+        const gasUrl = localStorage.getItem('cmp_gas_webapp_url') || DEFAULT_GAS_WEBAPP_URL;
+        if (gasUrl) {
+          const sep = gasUrl.indexOf('?') === -1 ? '?' : '&';
+          const syncUrl = gasUrl + sep + 'api=sync&slot=' + encodeURIComponent(state.currentSlot);
+          fetch(syncUrl, { credentials: 'omit', cache: 'no-store' })
+            .then(function(r) { return r.json(); })
+            .then(function(res) {
+              btn.disabled = false;
+              btn.classList.remove('spinning');
+              if (res && res.success && res.digest && res.digest.slot) {
+                state.digests[res.digest.slot] = res.digest;
+                localStorage.setItem('cmp_digests_v4_clean', JSON.stringify(state.digests));
+                triggerPageTransition();
+                renderAll();
+                showToast('ซิงก์และอัปเดตข้อมูลสรุปครบทุกบัญชีแล้ว!');
+              } else {
+                fetchFromExternalGasUrl(gasUrl);
+              }
+            })
+            .catch(function() {
+              btn.disabled = false;
+              btn.classList.remove('spinning');
+              fetchFromExternalGasUrl(gasUrl);
+            });
+        } else {
           btn.disabled = false;
           btn.classList.remove('spinning');
-          state.digests[state.currentSlot].createdAt = 'ซิงก์ล่าสุดเมื่อสักครู่';
-          triggerPageTransition();
-          renderAll();
-          showToast('ซิงก์และอัปเดตข้อมูลสรุปครบทุกบัญชีแล้ว!');
-        }, 700);
+          showToast('กรุณาตั้งค่า Web App URL ในเมนู บัญชี & API');
+        }
       }
     }
 
@@ -2639,7 +2661,7 @@
     function openSettingsModal() {
       document.getElementById('settingsWebhookInput').value = state.webhookUrl;
       const gasInput = document.getElementById('gasWebAppUrlInput');
-      if (gasInput) gasInput.value = localStorage.getItem('cmp_gas_webapp_url') || '';
+      if (gasInput) gasInput.value = localStorage.getItem('cmp_gas_webapp_url') || DEFAULT_GAS_WEBAPP_URL;
       document.getElementById('settingsModal').classList.add('open');
     }
 
@@ -2720,7 +2742,7 @@
     function fetchFromExternalGasUrl(gasUrl) {
       if (!gasUrl) return;
       const sep = gasUrl.indexOf('?') === -1 ? '?api=data' : '&api=data';
-      fetch(gasUrl + sep)
+      fetch(gasUrl + sep, { credentials: 'omit', cache: 'no-store' })
         .then(function(r) { return r.json(); })
         .then(function(res) {
           if (res && res.success && res.digests && res.digests.length > 0) {

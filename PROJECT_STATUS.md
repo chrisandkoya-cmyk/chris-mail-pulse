@@ -4,6 +4,16 @@
 เตรียมสคริปต์ [`deploy-on-pc.ps1`](deploy-on-pc.ps1) และข้อมูลทั้งหมดไว้ในรีโป `https://github.com/chrisandkoya-cmyk/chris-mail-pulse` เรียบร้อยแล้ว เพื่อให้ **Antigravity บนเครื่องคอมของคริส (`DESKTOP-U0AMFJ7`)** ดึงรีโปไปรันเชื่อมสิทธิ์อ่าน Gmail (`Code.gs` / `clasp`) ได้ทันทีโดยที่คริสไม่ต้องก๊อปวางโค้ดเองบนมือถือ
 
 ## บันทึกการทำงาน (ล่าสุดอยู่บนสุด)
+### 2026-11-29 00:40 — Antigravity
+- ✅ เสร็จแล้ว: เชื่อม `GEMINI_API_KEY` ใน Script Properties, อัปเกรดโมเดล AI เป็น `gemini-3.5-flash-lite` (Free Tier) พร้อม Header `x-goog-api-key`, เพิ่มฟังก์ชัน `syncAllEmailsOnce()` + ระบบแบ่งเก็บ Chunk ลง Google Sheet (`Code.gs` เวอร์ชัน 4), รันดึงและสรุปอีเมลทั้งหมดในกล่อง `noname04581@gmail.com` ครบทุกฉบับจำนวน **6,719 ฉบับ** (สำคัญ/ด่วน 2,743 • ทั่วไป 2,332 • โปรโมชัน 1,644) สำเร็จ และลบ Trigger ชั่วคราวเหลือเฉพาะรอบ 05:00 & 18:00 น. ตามปกติ
+- 📝 ไฟล์ที่แก้: `Code.gs`, `index.html`, `PROJECT_STATUS.md`
+- ⏳ ค้าง/ขั้นถัดไป: อัปโหลดขึ้น GitHub Pages (`https://chrisandkoya-cmyk.github.io/chris-mail-pulse/`)
+
+### 2026-11-28 21:21 — Antigravity
+- ✅ เสร็จแล้ว: ติดตั้ง `Code.gs` และ `index.html` ขึ้น Google Apps Script ของเมลหลัก `noname04581@gmail.com` (`1blWE4fUMZNwUQJDDRT_tJmXktldbnxNooHeqR4j_lzxvafZ2RuSIFqiv`), อนุมัติสิทธิ์ Gmail/Sheets, รัน `setupDailyTriggers()` ตั้งเวลา 05:00 & 18:00 น. และ Deploy Web App (`https://script.google.com/macros/s/AKfycbxFDxPiqEAL-xdimsknjWTOcwl4cXMh6MjdToDCk7ChyJAK3nTkOfjzc-0rh40sDMzM/exec`) สำเร็จ พร้อมแก้ปัญหาหน้าจอ Google Drive multi-account error โดยฝัง `DEFAULT_GAS_WEBAPP_URL` + `credentials: 'omit'` + `?api=sync` ลงใน `index.html` และ `Code.gs` เพื่อให้เปิดผ่าน GitHub Pages (`https://chrisandkoya-cmyk.github.io/chris-mail-pulse/`) ได้ทันทีบนทุกอุปกรณ์โดยไม่ติดหน้า Google Drive อีกเลย
+- 📝 ไฟล์ที่แก้: `Code.gs`, `index.html`, `PROJECT_STATUS.md`
+- ⏳ ค้าง/ขั้นถัดไป: รัน `git push` เพื่ออัปเดต GitHub Pages (และใส่ Gemini API Key ในเมนู `บัญชี & API` หากต้องการสรุปด้วย AI เต็มรูปแบบ)
+
 ### 2026-11-28 18:42 — Antigravity
 - ✅ เสร็จแล้ว: สร้างสคริปต์ติดตั้งอัตโนมัติสำหรับเครื่องคอม `deploy-on-pc.ps1` (ใช้ `@google/clasp` อัปโหลด `Code.gs`, `index.html`, `appsscript.json` ขึ้น Google Apps Script ของเมลหลัก `noname04581@gmail.com` อัตโนมัติ) และเขียนคำสั่งส่งต่องานให้ Antigravity บนคอมใน `PROJECT_STATUS.md`
 - 📝 ไฟล์ที่แก้: `deploy-on-pc.ps1`, `PROJECT_STATUS.md`
